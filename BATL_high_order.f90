@@ -45,6 +45,16 @@ module BATL_high_order
   ! by simple averaging of the fine cells.
   real, public, allocatable:: LowOrder_CB(:,:,:,:)
 
+  ! If UseGhostJump is true, the high order prolongation of the face
+  ! ghost cells of the fine block is also replaced with the first order
+  ! prolongation where the solution is strongly discontinuous
+  ! across the resolution change. The high order
+  ! value is fully used if the relative jump |a-b|/(a+b) of the positive
+  ! variables is below GhostJumpMin, the first order value is used above
+  ! GhostJumpMax, and there is a linear transition in between.
+  logical, public:: UseGhostJump = .false.
+  real,    public:: GhostJumpMin = 0.2, GhostJumpMax = 0.5
+
   public:: low_order_crit
 
 contains
@@ -64,27 +74,63 @@ contains
 
   end function low_order_crit
   !============================================================================
-  subroutine limit_ghost_for_fine_blk(nVar, Crit, &
-       Coarse1_V, Coarse2_V, Ghost1_V, Ghost2_V, Ghost3_V)
+  subroutine limit_ghost_for_fine_blk(nVar, IsPositive_V, Crit, &
+       Coarse1_V, Coarse2_V, Coarse3_V, Fine1_V, Fine_VI, &
+       Ghost1_V, Ghost2_V, Ghost3_V)
 
     ! Combine the high order ghost cell values Ghost1_V, Ghost2_V
     ! and Ghost3_V (in increasing distance from the fine block) with the
     ! first order prolongation: the first two ghost cells are inside the
     ! first coarse cell, the third is inside the second coarse cell.
-    ! The weight of the first order prolongation is Crit, the
+    ! The weight of the first order prolongation is at least Crit, the
     ! low order criterion of the fine cells next to the resolution change.
+    !
+    ! If UseGhostJump is true, the weight also depends on the largest
+    ! relative jump |a - b| / (a + b)
+    ! of the positive variables (density, pressure) between the neighboring
+    ! elements of the stencil in the normal direction:
+    ! Coarse3, Coarse2, Coarse1, Fine1, Fine2, Fine3.
+    ! Fine1_V is the average of the fine cells next to the coarse
+    ! cell Coarse1_V. The same weight is used for all the variables.
+    ! The reason is that the high order prolongation is not conservative:
+    ! the average of the fine ghost cells is not the coarse cell value.
+    ! At a strong discontinuity the limited high order values are
+    ! somewhere between the fine and coarse values, and the fluxes of the
+    ! fine block can remove more mass and energy from the coarse cell
+    ! than there is.
 
     integer, intent(in):: nVar
+    logical, intent(in):: IsPositive_V(nVar)
     real, intent(in):: Crit
-    real, intent(in):: Coarse1_V(nVar), Coarse2_V(nVar)
+    real, intent(in):: Coarse1_V(nVar), Coarse2_V(nVar), Coarse3_V(nVar)
+    real, intent(in):: Fine1_V(nVar)     ! average of first fine cells
+    real, intent(in):: Fine_VI(nVar,3)   ! first three fine cells
     real, intent(inout):: Ghost1_V(nVar), Ghost2_V(nVar), Ghost3_V(nVar)
 
-    real:: Weight
+    integer:: iVar, i
+    real:: Ratio, Weight, Cell_I(6)
     !--------------------------------------------------------------------------
-    if(Crit <= 0.0) RETURN
-
     ! Weight of the high order prolongation
-    Weight = max(0.0, 1.0 - Crit)
+    Weight = 1.0 - Crit
+
+    if(UseGhostJump)then
+       Ratio = 0.0
+       do iVar = 1, nVar
+          if(.not.IsPositive_V(iVar)) CYCLE
+          Cell_I = [ Coarse3_V(iVar), Coarse2_V(iVar), Coarse1_V(iVar), &
+               Fine1_V(iVar), Fine_VI(iVar,2), Fine_VI(iVar,3) ]
+          if(any(Cell_I <= 0.0)) CYCLE
+          do i = 1, 5
+             Ratio = max(Ratio, &
+                  abs(Cell_I(i+1) - Cell_I(i))/(Cell_I(i+1) + Cell_I(i)))
+          end do
+       end do
+       if(Ratio > GhostJumpMin) Weight = min(Weight, &
+            (GhostJumpMax - Ratio)/(GhostJumpMax - GhostJumpMin))
+    end if
+
+    if(Weight >= 1.0) RETURN
+    Weight = max(0.0, Weight)
 
     ! First and second ghost cells are inside the first coarse cell
     Ghost1_V = Coarse1_V + Weight*(Ghost1_V - Coarse1_V)
@@ -94,23 +140,48 @@ contains
 
   end subroutine limit_ghost_for_fine_blk
   !============================================================================
-  subroutine limit_corrected_ghost(nVar, Crit, Partner_V, Ghost_V)
+  subroutine limit_corrected_ghost(nVar, IsPositive_V, Crit, Fine_V, &
+       Partner_V, Ghost_V)
 
     ! Near the corner of the refined region the face ghost cell Ghost_V of
     ! the fine block is interpolated between the cells of the fine edge
     ! neighbor and the face ghost cells further away from the edge.
-    ! Partner_V is the next ghost cell away from the edge, which is inside
-    ! the same coarse cell as Ghost_V. Replace the interpolated value with
-    ! Partner_V with a weight given by the low order criterion Crit.
+    ! Fine_V is the closest cell of the fine edge neighbor, Partner_V is the
+    ! next ghost cell on the other side, which is inside the same coarse cell
+    ! as Ghost_V. Replace the interpolated value with Partner_V with a
+    ! weight that is at least the low order criterion Crit. If UseGhostJump
+    ! is true, also do this if the positive variables change a lot between
+    ! Fine_V and Partner_V.
+    ! See limit_ghost_for_fine_blk for the reasons.
 
     integer, intent(in):: nVar
+    logical, intent(in):: IsPositive_V(nVar)
     real, intent(in):: Crit
-    real, intent(in):: Partner_V(nVar)
+    real, intent(in):: Fine_V(nVar), Partner_V(nVar)
     real, intent(inout):: Ghost_V(nVar)
-    !--------------------------------------------------------------------------
-    if(Crit <= 0.0) RETURN
 
-    Ghost_V = Partner_V + max(0.0, 1.0 - Crit)*(Ghost_V - Partner_V)
+    integer:: iVar
+    real:: Ratio, Weight
+    !--------------------------------------------------------------------------
+    ! Weight of the high order interpolation
+    Weight = 1.0 - Crit
+
+    if(UseGhostJump)then
+       Ratio = 0.0
+       do iVar = 1, nVar
+          if(.not.IsPositive_V(iVar)) CYCLE
+          if(Partner_V(iVar) <= 0.0 .or. Fine_V(iVar) <= 0.0) CYCLE
+          Ratio = max(Ratio, abs(Fine_V(iVar) - Partner_V(iVar)) &
+               /(Fine_V(iVar) + Partner_V(iVar)))
+       end do
+       if(Ratio > GhostJumpMin) Weight = min(Weight, &
+            (GhostJumpMax - Ratio)/(GhostJumpMax - GhostJumpMin))
+    end if
+
+    if(Weight >= 1.0) RETURN
+    Weight = max(0.0, Weight)
+
+    Ghost_V = Partner_V + Weight*(Ghost_V - Partner_V)
 
   end subroutine limit_corrected_ghost
   !============================================================================
@@ -767,6 +838,8 @@ contains
          jP2, jM2, iP2, iM2, kP2, kM2, iP3, jP3, kP3, iVar
 
     real :: FieldFine_VI(nVar,3),Ghost_I(3)
+    real :: FineAvg_V(nVar)
+    real, parameter:: InvPair = 0.5**(nDim-1)
     real :: FieldCoarse_VIII(nVar,0:5,0:5,3)
 
     integer:: iNode1, iNode2, iNode3, iNode0
@@ -919,15 +992,25 @@ contains
                 Field_VG(iVar,im1_,j2,k2) = Ghost_I(2)
                 Field_VG(iVar,im2_,j2,k2) = Ghost_I(3)
              enddo
-             if(allocated(LowOrder_CB)) call limit_ghost_for_fine_blk( &
-                  nVar, &
+             if(allocated(LowOrder_CB) .or. UseGhostJump)then
+                ! Average fine cells to the line of the coarse cell centers
+                do iVar = 1, nVar
+                   if(.not.IsPositive_V(iVar)) CYCLE
+                   FineAvg_V(iVar) = InvPair*sum( &
+                        Field1_VG(iVar,1,j1:j1+1,k1:k1+min(1,nK-1)))
+                end do
+                call limit_ghost_for_fine_blk( &
+                  nVar, IsPositive_V, &
                   max(low_order_crit(1,j2,k2,iBlock), &
                   low_order_crit(i2_,j2,k2,iBlock)), &
                   FieldCoarse_VIII(:,3,min(3,nK),1), &
                   FieldCoarse_VIII(:,3,min(3,nK),2), &
+                  FieldCoarse_VIII(:,3,min(3,nK),3), &
+                  FineAvg_V, FieldFine_VI, &
                   Field_VG(:,i0_,j2,k2), &
                   Field_VG(:,im1_,j2,k2), &
                   Field_VG(:,im2_,j2,k2))
+             end if
 
           end do; end do
        end do; end do
@@ -1053,15 +1136,25 @@ contains
                 Field_VG(iVar,nIp2_,j2,k2) = Ghost_I(2)
                 Field_VG(iVar,nIp3_,j2,k2) = Ghost_I(3)
              enddo
-             if(allocated(LowOrder_CB)) call limit_ghost_for_fine_blk( &
-                  nVar, &
+             if(allocated(LowOrder_CB) .or. UseGhostJump)then
+                ! Average fine cells to the line of the coarse cell centers
+                do iVar = 1, nVar
+                   if(.not.IsPositive_V(iVar)) CYCLE
+                   FineAvg_V(iVar) = InvPair*sum( &
+                        Field1_VG(iVar,nI,j1:j1+1,k1:k1+min(1,nK-1)))
+                end do
+                call limit_ghost_for_fine_blk( &
+                  nVar, IsPositive_V, &
                   max(low_order_crit(nI,j2,k2,iBlock), &
                   low_order_crit(nIm1_,j2,k2,iBlock)), &
                   FieldCoarse_VIII(:,3,min(3,nK),1), &
                   FieldCoarse_VIII(:,3,min(3,nK),2), &
+                  FieldCoarse_VIII(:,3,min(3,nK),3), &
+                  FineAvg_V, FieldFine_VI, &
                   Field_VG(:,nIp1_,j2,k2), &
                   Field_VG(:,nIp2_,j2,k2), &
                   Field_VG(:,nIp3_,j2,k2))
+             end if
 
           end do; end do
        end do; end do
@@ -1187,15 +1280,25 @@ contains
                 Field_VG(iVar,i2,jm1_,k2) = Ghost_I(2)
                 Field_VG(iVar,i2,jm2_,k2) = Ghost_I(3)
              enddo
-             if(allocated(LowOrder_CB)) call limit_ghost_for_fine_blk( &
-                  nVar, &
+             if(allocated(LowOrder_CB) .or. UseGhostJump)then
+                ! Average fine cells to the line of the coarse cell centers
+                do iVar = 1, nVar
+                   if(.not.IsPositive_V(iVar)) CYCLE
+                   FineAvg_V(iVar) = InvPair*sum( &
+                        Field1_VG(iVar,i1:i1+1,1,k1:k1+min(1,nK-1)))
+                end do
+                call limit_ghost_for_fine_blk( &
+                  nVar, IsPositive_V, &
                   max(low_order_crit(i2,1,k2,iBlock), &
                   low_order_crit(i2,j2_,k2,iBlock)), &
                   FieldCoarse_VIII(:,3,min(3,nK),1), &
                   FieldCoarse_VIII(:,3,min(3,nK),2), &
+                  FieldCoarse_VIII(:,3,min(3,nK),3), &
+                  FineAvg_V, FieldFine_VI, &
                   Field_VG(:,i2,j0_,k2), &
                   Field_VG(:,i2,jm1_,k2), &
                   Field_VG(:,i2,jm2_,k2))
+             end if
 
           end do; end do
        end do; end do
@@ -1321,15 +1424,25 @@ contains
                 Field_VG(iVar,i2,nJp2_, k2) = Ghost_I(2)
                 Field_VG(iVar,i2,nJp3_, k2) = Ghost_I(3)
              enddo
-             if(allocated(LowOrder_CB)) call limit_ghost_for_fine_blk( &
-                  nVar, &
+             if(allocated(LowOrder_CB) .or. UseGhostJump)then
+                ! Average fine cells to the line of the coarse cell centers
+                do iVar = 1, nVar
+                   if(.not.IsPositive_V(iVar)) CYCLE
+                   FineAvg_V(iVar) = InvPair*sum( &
+                        Field1_VG(iVar,i1:i1+1,nJ,k1:k1+min(1,nK-1)))
+                end do
+                call limit_ghost_for_fine_blk( &
+                  nVar, IsPositive_V, &
                   max(low_order_crit(i2,nJ,k2,iBlock), &
                   low_order_crit(i2,nJm1_,k2,iBlock)), &
                   FieldCoarse_VIII(:,3,min(3,nK),1), &
                   FieldCoarse_VIII(:,3,min(3,nK),2), &
+                  FieldCoarse_VIII(:,3,min(3,nK),3), &
+                  FineAvg_V, FieldFine_VI, &
                   Field_VG(:,i2,nJp1_,k2), &
                   Field_VG(:,i2,nJp2_,k2), &
                   Field_VG(:,i2,nJp3_,k2))
+             end if
           end do; end do
        end do; end do
     end if
@@ -1449,15 +1562,25 @@ contains
                 Field_VG(iVar,i2,j2,km1_) = Ghost_I(2)
                 Field_VG(iVar,i2,j2,km2_) = Ghost_I(3)
              enddo
-             if(allocated(LowOrder_CB)) call limit_ghost_for_fine_blk( &
-                  nVar, &
+             if(allocated(LowOrder_CB) .or. UseGhostJump)then
+                ! Average fine cells to the line of the coarse cell centers
+                do iVar = 1, nVar
+                   if(.not.IsPositive_V(iVar)) CYCLE
+                   FineAvg_V(iVar) = InvPair*sum( &
+                        Field1_VG(iVar,i1:i1+1,j1:j1+1,1))
+                end do
+                call limit_ghost_for_fine_blk( &
+                  nVar, IsPositive_V, &
                   max(low_order_crit(i2,j2,1,iBlock), &
                   low_order_crit(i2,j2,k2_,iBlock)), &
                   FieldCoarse_VIII(:,3,min(3,nK),1), &
                   FieldCoarse_VIII(:,3,min(3,nK),2), &
+                  FieldCoarse_VIII(:,3,min(3,nK),3), &
+                  FineAvg_V, FieldFine_VI, &
                   Field_VG(:,i2,j2,k0_), &
                   Field_VG(:,i2,j2,km1_), &
                   Field_VG(:,i2,j2,km2_))
+             end if
           enddo; enddo
        enddo; enddo
 
@@ -1576,15 +1699,25 @@ contains
                 Field_VG(iVar,i2,j2,nKp2_) = Ghost_I(2)
                 Field_VG(iVar,i2,j2,nKp3_) = Ghost_I(3)
              enddo
-             if(allocated(LowOrder_CB)) call limit_ghost_for_fine_blk( &
-                  nVar, &
+             if(allocated(LowOrder_CB) .or. UseGhostJump)then
+                ! Average fine cells to the line of the coarse cell centers
+                do iVar = 1, nVar
+                   if(.not.IsPositive_V(iVar)) CYCLE
+                   FineAvg_V(iVar) = InvPair*sum( &
+                        Field1_VG(iVar,i1:i1+1,j1:j1+1,nk))
+                end do
+                call limit_ghost_for_fine_blk( &
+                  nVar, IsPositive_V, &
                   max(low_order_crit(i2,j2,nk,iBlock), &
                   low_order_crit(i2,j2,nKm1_,iBlock)), &
                   FieldCoarse_VIII(:,3,min(3,nK),1), &
                   FieldCoarse_VIII(:,3,min(3,nK),2), &
+                  FieldCoarse_VIII(:,3,min(3,nK),3), &
+                  FineAvg_V, FieldFine_VI, &
                   Field_VG(:,i2,j2,nKp1_), &
                   Field_VG(:,i2,j2,nKp2_), &
                   Field_VG(:,i2,j2,nKp3_))
+             end if
           enddo; enddo
        enddo; enddo
     endif
@@ -1676,9 +1809,10 @@ contains
                            CellValue_I, Distance_I,&
                            IsPositiveIn=IsPositive_V(iVar))
                    enddo ! iVar
-                   if(allocated(LowOrder_CB)) &
+                   if(allocated(LowOrder_CB) .or. UseGhostJump) &
                         call limit_corrected_ghost(nVar, &
-                        low_order_crit(i,jBegin,k,iBlock), &
+                        IsPositive_V, low_order_crit(i,jBegin,k,iBlock), &
+                        Field_VG(:,i,jBegin-Dj,k), &
                         Field_VG(:,i,jBegin+Dj,k), Field_VG(:,i,jBegin,k))
                 enddo ! i
 
@@ -1715,9 +1849,10 @@ contains
                            IsPositiveIn=IsPositive_V(iVar))
 
                    enddo ! ivar
-                   if(allocated(LowOrder_CB)) &
+                   if(allocated(LowOrder_CB) .or. UseGhostJump) &
                         call limit_corrected_ghost(nVar, &
-                        low_order_crit(iBegin,j,k,iBlock), &
+                        IsPositive_V, low_order_crit(iBegin,j,k,iBlock), &
+                        Field_VG(:,iBegin-Di,j,k), &
                         Field_VG(:,iBegin+Di,j,k), Field_VG(:,iBegin,j,k))
                 enddo ! j
              enddo ! idir1
@@ -2084,9 +2219,10 @@ contains
                               IsPositiveIn=IsPositive_V(iVar)))
                       endif
                    enddo
-                   if(allocated(LowOrder_CB)) &
+                   if(allocated(LowOrder_CB) .or. UseGhostJump) &
                         call limit_corrected_ghost(nVar, &
-                        low_order_crit(i,j,k,iBlock), &
+                        IsPositive_V, low_order_crit(i,j,k,iBlock), &
+                        Field_VG(:,i-Di1,j-Dj1,k-Dk1), &
                         Field_VG(:,i+Di1,j+Dj1,k+Dk1), Field_VG(:,i,j,k))
 
                 enddo; enddo; enddo
