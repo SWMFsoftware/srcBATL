@@ -37,7 +37,82 @@ module BATL_high_order
 
   public:: limit_interpolation
 
+  ! If LowOrder_CB is allocated, the high order ghost cells at resolution
+  ! changes follow this low order criterion of the cells that
+  ! is set by the application (0: high order, 1: low order).
+  ! Where the criterion is on, the fine ghost cells are set by first order
+  ! prolongation (value of the coarse cell) and the coarse ghost cells
+  ! by simple averaging of the fine cells.
+  real, public, allocatable:: LowOrder_CB(:,:,:,:)
+
+  public:: low_order_crit
+
 contains
+  !============================================================================
+  real function low_order_crit(i, j, k, iBlock)
+
+    ! Low order criterion of the physical cell closest to cell i,j,k
+
+    use BATL_size, ONLY: nI, nJ, nK
+
+    integer, intent(in):: i, j, k, iBlock
+    !--------------------------------------------------------------------------
+    low_order_crit = 0.0
+    if(.not.allocated(LowOrder_CB)) RETURN
+    low_order_crit = LowOrder_CB( &
+         min(max(i,1),nI), min(max(j,1),nJ), min(max(k,1),nK), iBlock)
+
+  end function low_order_crit
+  !============================================================================
+  subroutine limit_ghost_for_fine_blk(nVar, Crit, &
+       Coarse1_V, Coarse2_V, Ghost1_V, Ghost2_V, Ghost3_V)
+
+    ! Combine the high order ghost cell values Ghost1_V, Ghost2_V
+    ! and Ghost3_V (in increasing distance from the fine block) with the
+    ! first order prolongation: the first two ghost cells are inside the
+    ! first coarse cell, the third is inside the second coarse cell.
+    ! The weight of the first order prolongation is Crit, the
+    ! low order criterion of the fine cells next to the resolution change.
+
+    integer, intent(in):: nVar
+    real, intent(in):: Crit
+    real, intent(in):: Coarse1_V(nVar), Coarse2_V(nVar)
+    real, intent(inout):: Ghost1_V(nVar), Ghost2_V(nVar), Ghost3_V(nVar)
+
+    real:: Weight
+    !--------------------------------------------------------------------------
+    if(Crit <= 0.0) RETURN
+
+    ! Weight of the high order prolongation
+    Weight = max(0.0, 1.0 - Crit)
+
+    ! First and second ghost cells are inside the first coarse cell
+    Ghost1_V = Coarse1_V + Weight*(Ghost1_V - Coarse1_V)
+    Ghost2_V = Coarse1_V + Weight*(Ghost2_V - Coarse1_V)
+    ! Third ghost cell is inside the second coarse cell
+    Ghost3_V = Coarse2_V + Weight*(Ghost3_V - Coarse2_V)
+
+  end subroutine limit_ghost_for_fine_blk
+  !============================================================================
+  subroutine limit_corrected_ghost(nVar, Crit, Partner_V, Ghost_V)
+
+    ! Near the corner of the refined region the face ghost cell Ghost_V of
+    ! the fine block is interpolated between the cells of the fine edge
+    ! neighbor and the face ghost cells further away from the edge.
+    ! Partner_V is the next ghost cell away from the edge, which is inside
+    ! the same coarse cell as Ghost_V. Replace the interpolated value with
+    ! Partner_V with a weight given by the low order criterion Crit.
+
+    integer, intent(in):: nVar
+    real, intent(in):: Crit
+    real, intent(in):: Partner_V(nVar)
+    real, intent(inout):: Ghost_V(nVar)
+    !--------------------------------------------------------------------------
+    if(Crit <= 0.0) RETURN
+
+    Ghost_V = Partner_V + max(0.0, 1.0 - Crit)*(Ghost_V - Partner_V)
+
+  end subroutine limit_corrected_ghost
   !============================================================================
   real function correct_face_value(FaceValue, CellValue_I)
   !$acc routine seq
@@ -675,6 +750,7 @@ contains
     ! change in only one direction).
 
     use BATL_tree, ONLY: DiLevelNei_IIIB, iNodeNei_IIIB
+    use BATL_size, ONLY: nDim
     use BATL_size, ONLY: MinI, MaxI, MinJ, MaxJ, MinK, MaxK, &
          nI, nJ, nK, i0_,i2_,j0_, j2_, nJp1_, nJm1_, k0_, k2_, nKp1_, nKm1_, &
          jm2_,jm1_,nJm2_,nJm1_,nJp2_,nJp3_,km2_,km1_,nKm2_,nKm1_,nKp2_,&
@@ -843,6 +919,15 @@ contains
                 Field_VG(iVar,im1_,j2,k2) = Ghost_I(2)
                 Field_VG(iVar,im2_,j2,k2) = Ghost_I(3)
              enddo
+             if(allocated(LowOrder_CB)) call limit_ghost_for_fine_blk( &
+                  nVar, &
+                  max(low_order_crit(1,j2,k2,iBlock), &
+                  low_order_crit(i2_,j2,k2,iBlock)), &
+                  FieldCoarse_VIII(:,3,min(3,nK),1), &
+                  FieldCoarse_VIII(:,3,min(3,nK),2), &
+                  Field_VG(:,i0_,j2,k2), &
+                  Field_VG(:,im1_,j2,k2), &
+                  Field_VG(:,im2_,j2,k2))
 
           end do; end do
        end do; end do
@@ -968,6 +1053,15 @@ contains
                 Field_VG(iVar,nIp2_,j2,k2) = Ghost_I(2)
                 Field_VG(iVar,nIp3_,j2,k2) = Ghost_I(3)
              enddo
+             if(allocated(LowOrder_CB)) call limit_ghost_for_fine_blk( &
+                  nVar, &
+                  max(low_order_crit(nI,j2,k2,iBlock), &
+                  low_order_crit(nIm1_,j2,k2,iBlock)), &
+                  FieldCoarse_VIII(:,3,min(3,nK),1), &
+                  FieldCoarse_VIII(:,3,min(3,nK),2), &
+                  Field_VG(:,nIp1_,j2,k2), &
+                  Field_VG(:,nIp2_,j2,k2), &
+                  Field_VG(:,nIp3_,j2,k2))
 
           end do; end do
        end do; end do
@@ -1093,6 +1187,15 @@ contains
                 Field_VG(iVar,i2,jm1_,k2) = Ghost_I(2)
                 Field_VG(iVar,i2,jm2_,k2) = Ghost_I(3)
              enddo
+             if(allocated(LowOrder_CB)) call limit_ghost_for_fine_blk( &
+                  nVar, &
+                  max(low_order_crit(i2,1,k2,iBlock), &
+                  low_order_crit(i2,j2_,k2,iBlock)), &
+                  FieldCoarse_VIII(:,3,min(3,nK),1), &
+                  FieldCoarse_VIII(:,3,min(3,nK),2), &
+                  Field_VG(:,i2,j0_,k2), &
+                  Field_VG(:,i2,jm1_,k2), &
+                  Field_VG(:,i2,jm2_,k2))
 
           end do; end do
        end do; end do
@@ -1218,6 +1321,15 @@ contains
                 Field_VG(iVar,i2,nJp2_, k2) = Ghost_I(2)
                 Field_VG(iVar,i2,nJp3_, k2) = Ghost_I(3)
              enddo
+             if(allocated(LowOrder_CB)) call limit_ghost_for_fine_blk( &
+                  nVar, &
+                  max(low_order_crit(i2,nJ,k2,iBlock), &
+                  low_order_crit(i2,nJm1_,k2,iBlock)), &
+                  FieldCoarse_VIII(:,3,min(3,nK),1), &
+                  FieldCoarse_VIII(:,3,min(3,nK),2), &
+                  Field_VG(:,i2,nJp1_,k2), &
+                  Field_VG(:,i2,nJp2_,k2), &
+                  Field_VG(:,i2,nJp3_,k2))
           end do; end do
        end do; end do
     end if
@@ -1337,6 +1449,15 @@ contains
                 Field_VG(iVar,i2,j2,km1_) = Ghost_I(2)
                 Field_VG(iVar,i2,j2,km2_) = Ghost_I(3)
              enddo
+             if(allocated(LowOrder_CB)) call limit_ghost_for_fine_blk( &
+                  nVar, &
+                  max(low_order_crit(i2,j2,1,iBlock), &
+                  low_order_crit(i2,j2,k2_,iBlock)), &
+                  FieldCoarse_VIII(:,3,min(3,nK),1), &
+                  FieldCoarse_VIII(:,3,min(3,nK),2), &
+                  Field_VG(:,i2,j2,k0_), &
+                  Field_VG(:,i2,j2,km1_), &
+                  Field_VG(:,i2,j2,km2_))
           enddo; enddo
        enddo; enddo
 
@@ -1455,6 +1576,15 @@ contains
                 Field_VG(iVar,i2,j2,nKp2_) = Ghost_I(2)
                 Field_VG(iVar,i2,j2,nKp3_) = Ghost_I(3)
              enddo
+             if(allocated(LowOrder_CB)) call limit_ghost_for_fine_blk( &
+                  nVar, &
+                  max(low_order_crit(i2,j2,nk,iBlock), &
+                  low_order_crit(i2,j2,nKm1_,iBlock)), &
+                  FieldCoarse_VIII(:,3,min(3,nK),1), &
+                  FieldCoarse_VIII(:,3,min(3,nK),2), &
+                  Field_VG(:,i2,j2,nKp1_), &
+                  Field_VG(:,i2,j2,nKp2_), &
+                  Field_VG(:,i2,j2,nKp3_))
           enddo; enddo
        enddo; enddo
     endif
@@ -1546,6 +1676,10 @@ contains
                            CellValue_I, Distance_I,&
                            IsPositiveIn=IsPositive_V(iVar))
                    enddo ! iVar
+                   if(allocated(LowOrder_CB)) &
+                        call limit_corrected_ghost(nVar, &
+                        low_order_crit(i,jBegin,k,iBlock), &
+                        Field_VG(:,i,jBegin+Dj,k), Field_VG(:,i,jBegin,k))
                 enddo ! i
 
              enddo ! jDir1
@@ -1581,6 +1715,10 @@ contains
                            IsPositiveIn=IsPositive_V(iVar))
 
                    enddo ! ivar
+                   if(allocated(LowOrder_CB)) &
+                        call limit_corrected_ghost(nVar, &
+                        low_order_crit(iBegin,j,k,iBlock), &
+                        Field_VG(:,iBegin+Di,j,k), Field_VG(:,iBegin,j,k))
                 enddo ! j
              enddo ! idir1
           endif
@@ -1946,6 +2084,10 @@ contains
                               IsPositiveIn=IsPositive_V(iVar)))
                       endif
                    enddo
+                   if(allocated(LowOrder_CB)) &
+                        call limit_corrected_ghost(nVar, &
+                        low_order_crit(i,j,k,iBlock), &
+                        Field_VG(:,i+Di1,j+Dj1,k+Dk1), Field_VG(:,i,j,k))
 
                 enddo; enddo; enddo
 

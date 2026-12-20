@@ -14,7 +14,8 @@ module BATL_pass_cell
   	prolong_high_order_amr, &
   	prolong_high_order_face_ghost, &
   	correct_face_ghost_for_fine_block, &
-  	limit_interpolation, restrict_high_order_amr
+  	limit_interpolation, restrict_high_order_amr, &
+       LowOrder_CB
   use BATL_size, ONLY: MaxDim
   use ModUtilities, ONLY: CON_stop, lower_case
   use ModMpi
@@ -3831,6 +3832,23 @@ contains
             endif ! nEdge
          endif ! nResChange
       endif ! nK
+
+      if(allocated(LowOrder_CB))then
+         ! Use simple restriction where the low order criterion is on
+         do k = 1, max(nK/2,1); do j = 1, max(nJ/2,1); do i = 1, nI/2
+            i0 = 2*i - 1
+            j0 = min(2*j - 1, nJ); jC = min(2*j, nJ)
+            k0 = min(2*k - 1, nK); kC = min(2*k, nK)
+            Weight1 = maxval(LowOrder_CB(i0:i0+1,j0:jC,k0:kC,iBlock))
+            if(Weight1 <= 0.0) CYCLE
+            Weight2 = Weight1/size(LowOrder_CB(i0:i0+1,j0:jC,k0:kC,iBlock))
+            do iVar = 1, nVar
+               State_VIIIB(iVar,i,j,k,iBlock) = &
+                    (1 - Weight1)*State_VIIIB(iVar,i,j,k,iBlock) + &
+                    Weight2*sum(State_VGB(iVar,i0:i0+1,j0:jC,k0:kC,iBlock))
+            end do
+         end do; end do; end do
+      end if
 
       IsAccurate_B(iBlock) = .true.
 
