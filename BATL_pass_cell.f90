@@ -14,8 +14,7 @@ module BATL_pass_cell
   	prolong_high_order_amr, &
   	prolong_high_order_face_ghost, &
   	correct_face_ghost_for_fine_block, &
-  	limit_interpolation, restrict_high_order_amr, &
-       LowOrder_CB
+  	limit_interpolation, restrict_high_order_amr, LowOrder_CB
   use BATL_size, ONLY: MaxDim
   use ModUtilities, ONLY: CON_stop, lower_case
   use ModMpi
@@ -2693,6 +2692,10 @@ contains
       integer:: nResChange, nEdge, nCorrect, iGhost, iCalTime
       real:: Weight1, Weight2
 
+      ! Low order criterion and number of fine cells in a coarse cell
+      real:: Crit
+      integer:: nFine
+
       character(len=*), parameter:: NameSub = 'calc_accurate_coarsened_block'
       !------------------------------------------------------------------------
       Cell1_I = 0; Cell2_I = 0; Cell3_I = 0
@@ -3834,18 +3837,33 @@ contains
       endif ! nK
 
       if(allocated(LowOrder_CB))then
-         ! Use simple restriction where the low order criterion is on
+         ! State_VIIIB contains the high order restriction of the fine block.
+         ! Where the application set the low order criterion, replace it with
+         ! the simple average of the fine cells covered by the coarse cell,
+         ! so the restriction follows the face values of the fine block.
+         !
+         ! Loop over the cells i,j,k of the coarsened block
          do k = 1, max(nK/2,1); do j = 1, max(nJ/2,1); do i = 1, nI/2
-            i0 = 2*i - 1
-            j0 = min(2*j - 1, nJ); jC = min(2*j, nJ)
-            k0 = min(2*k - 1, nK); kC = min(2*k, nK)
-            Weight1 = maxval(LowOrder_CB(i0:i0+1,j0:jC,k0:kC,iBlock))
-            if(Weight1 <= 0.0) CYCLE
-            Weight2 = Weight1/size(LowOrder_CB(i0:i0+1,j0:jC,k0:kC,iBlock))
+            ! Coarse cell i,j,k covers fine cells i0:iC, j0:jC, k0:kC
+            ! (a single cell in the ignored dimensions)
+            i0 = 2*i - 1;           iC = 2*i
+            j0 = min(2*j - 1, nJ);  jC = min(2*j, nJ)
+            k0 = min(2*k - 1, nK);  kC = min(2*k, nK)
+
+            ! The coarse cell is as low order as the lowest order fine cell
+            ! it covers: 0 is high order, 1 is simple average
+            Crit = maxval(LowOrder_CB(i0:iC,j0:jC,k0:kC,iBlock))
+            if(Crit <= 0.0) CYCLE
+
+            ! Number of fine cells covered: 2, 4 or 8 in 1, 2 or 3D
+            nFine = (iC - i0 + 1)*(jC - j0 + 1)*(kC - k0 + 1)
+
+            ! Linear combination of high order restriction and simple average
+            ! with the same weight as used for the face values
             do iVar = 1, nVar
                State_VIIIB(iVar,i,j,k,iBlock) = &
-                    (1 - Weight1)*State_VIIIB(iVar,i,j,k,iBlock) + &
-                    Weight2*sum(State_VGB(iVar,i0:i0+1,j0:jC,k0:kC,iBlock))
+                    (1 - Crit)*State_VIIIB(iVar,i,j,k,iBlock) + Crit* &
+                    sum(State_VGB(iVar,i0:iC,j0:jC,k0:kC,iBlock))/nFine
             end do
          end do; end do; end do
       end if
