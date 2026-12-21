@@ -37,7 +37,30 @@ module BATL_high_order
 
   public:: limit_interpolation
 
+  ! If LowOrder_CB is allocated, the high order ghost cells at resolution
+  ! changes follow this low order criterion of the cells that
+  ! is set by the application (0: high order, 1: low order).
+  ! Where the criterion is on, the fine ghost cells are set by first order
+  ! prolongation (value of the coarse cell) and the coarse ghost cells
+  ! by simple averaging of the fine cells.
+  real, public, allocatable:: LowOrder_CB(:,:,:,:)
+
 contains
+  !============================================================================
+  real function low_order_crit(i, j, k, iBlock)
+
+    ! Low order criterion of the physical cell closest to cell i,j,k
+
+    use BATL_size, ONLY: nI, nJ, nK
+
+    integer, intent(in):: i, j, k, iBlock
+    !--------------------------------------------------------------------------
+    low_order_crit = 0.0
+    if(.not.allocated(LowOrder_CB)) RETURN
+    low_order_crit = LowOrder_CB( &
+         min(max(i,1),nI), min(max(j,1),nJ), min(max(k,1),nK), iBlock)
+
+  end function low_order_crit
   !============================================================================
   real function correct_face_value(FaceValue, CellValue_I)
   !$acc routine seq
@@ -329,8 +352,8 @@ contains
          IsPositiveIn=IsPositiveIn)
   end function calc_edge_value
   !============================================================================
-  subroutine get_ghost_for_fine_blk(CoarseCell_III, FineCell_I, Ghost_I, &
-       UseOrder4In, IsAccurateIn_II, IsPositiveIn)
+  subroutine get_ghost_for_fine_blk(CoarseCell_III, FineCell_I, Crit, &
+       Ghost_I, UseOrder4In, IsAccurateIn_II, IsPositiveIn)
 
     ! 2D:
     ! __________________________
@@ -363,12 +386,21 @@ contains
     use BATL_size, ONLY: nK
 
     real, intent(in):: CoarseCell_III(0:,0:,:), FineCell_I(:)
+    ! Crit is the low order criterion set by the application for the fine
+    ! cells next to the resolution change. It is the weight of the low order
+    ! scheme in the face values, and the ghost cells follow it:
+    !   Crit = 0     : high order prolongation only
+    !   Crit = 1     : first order prolongation only (ghost = coarse cell)
+    !   0 < Crit < 1 : linear combination of the two with weight Crit for
+    !                  the first order prolongation (transition region)
+    real, intent(in):: Crit
     real, intent(out):: Ghost_I(3)
     logical, optional, intent(in):: UseOrder4In, IsPositiveIn, &
          IsAccurateIn_II(0:,0:)
 
     integer, parameter:: Indexpp_=1,Indexp_=2,Index0_=3,Indexm_=4,Indexmm_=5
     real:: CoarseCell_I(3), CoarseCell_II(0:5,3)
+    real:: Coarse1, Coarse2
     integer:: i
     logical:: DoLimit = .true., UseOrder4 = .true., IsPositive
     logical:: IsAccurate_II(0:5,0:5)
@@ -379,6 +411,21 @@ contains
     ! Type=3: Both jM2 and jM1 are not accurate.
     integer:: iTypeAccurate
     !--------------------------------------------------------------------------
+    if(Crit > 0.0)then
+       ! Values for first order prolongation: the first two ghost cells are
+       ! inside the first coarse cell, the third is inside the second one
+       Coarse1 = CoarseCell_III(Index0_,min(Index0_,nK),1)
+       Coarse2 = CoarseCell_III(Index0_,min(Index0_,nK),2)
+       if(Crit >= 1.0)then
+          ! Fully low order: the high order values are not needed at all,
+          ! so return without calculating them
+          Ghost_I = [ Coarse1, Coarse1, Coarse2 ]
+          RETURN
+       end if
+    end if
+
+    ! Calculate the high order prolongation for Crit < 1
+
     DoLimit = .true.
     UseOrder4 = .false.
     if(present(UseOrder4In)) UseOrder4 = UseOrder4In
@@ -429,6 +476,11 @@ contains
 
     call interpolate_ghost_for_fine_blk(&
          CoarseCell_I,FineCell_I,Ghost_I,DoLimit,IsPositive)
+
+    ! Transition region: combine the high order values just calculated
+    ! with the first order prolongation
+    if(Crit > 0.0) Ghost_I = (1 - Crit)*Ghost_I &
+         + Crit*[ Coarse1, Coarse1, Coarse2 ]
 
   end subroutine get_ghost_for_fine_blk
   !============================================================================
@@ -691,6 +743,7 @@ contains
          jP2, jM2, iP2, iM2, kP2, kM2, iP3, jP3, kP3, iVar
 
     real :: FieldFine_VI(nVar,3),Ghost_I(3)
+    real :: Crit
     real :: FieldCoarse_VIII(nVar,0:5,0:5,3)
 
     integer:: iNode1, iNode2, iNode3, iNode0
@@ -834,9 +887,13 @@ contains
              FieldFine_VI(:,3) = Field1_VG(:,i3_,j2,k2)
 
              UseOrder4 = .not.DoOrder5Face_G(i0_,j2,k2)
+             ! Low order criterion of the first two fine cells
+             Crit = max(low_order_crit(1,j2,k2,iBlock), &
+                  low_order_crit(i2_,j2,k2,iBlock))
              do iVar = 1, nVar
                 call get_ghost_for_fine_blk(FieldCoarse_VIII(iVar,:,:,:), &
-                     FieldFine_VI(iVar,:), Ghost_I, UseOrder4, &
+                     FieldFine_VI(iVar,:), Crit, Ghost_I, &
+                     UseOrder4, &
                      IsAccurateIn_II=IsAccurate_II, &
                      IsPositiveIn=IsPositive_V(iVar))
                 Field_VG(iVar,i0_ ,j2,k2) = Ghost_I(1)
@@ -958,9 +1015,13 @@ contains
              FieldFine_VI(:,3) = Field1_VG(:,nIm2_,j2,k2)
 
              UseOrder4 = .not.DoOrder5Face_G(nIp1_,j2,k2)
+             ! Low order criterion of the first two fine cells
+             Crit = max(low_order_crit(nI,j2,k2,iBlock), &
+                  low_order_crit(nIm1_,j2,k2,iBlock))
              do iVar = 1, nVar
                 call get_ghost_for_fine_blk(FieldCoarse_VIII(iVar,:,:,:),&
-                     FieldFine_VI(iVar,:), Ghost_I, UseOrder4,&
+                     FieldFine_VI(iVar,:), Crit, Ghost_I, &
+                     UseOrder4, &
                      IsAccurateIn_II = IsAccurate_II, &
                      IsPositiveIn=IsPositive_V(iVar))
 
@@ -1084,9 +1145,13 @@ contains
              FieldFine_VI(:,3) = Field1_VG(:,i2,j3_,k2)
 
              UseOrder4 = .not.DoOrder5Face_G(i2,j0_,k2)
+             ! Low order criterion of the first two fine cells
+             Crit = max(low_order_crit(i2,1,k2,iBlock), &
+                  low_order_crit(i2,j2_,k2,iBlock))
              do iVar = 1, nVar
                 call get_ghost_for_fine_blk(FieldCoarse_VIII(iVar,:,:,:), &
-                     FieldFine_VI(iVar,:), Ghost_I, UseOrder4,&
+                     FieldFine_VI(iVar,:), Crit, Ghost_I, &
+                     UseOrder4, &
                      IsAccurateIn_II = IsAccurate_II, &
                      IsPositiveIn=IsPositive_V(iVar))
                 Field_VG(iVar,i2,j0_ ,k2) = Ghost_I(1)
@@ -1209,9 +1274,13 @@ contains
 
              UseOrder4 = .not.DoOrder5Face_G(i2,nJp1_,k2)
 
+             ! Low order criterion of the first two fine cells
+             Crit = max(low_order_crit(i2,nJ,k2,iBlock), &
+                  low_order_crit(i2,nJm1_,k2,iBlock))
              do iVar = 1, nVar
                 call get_ghost_for_fine_blk(FieldCoarse_VIII(iVar,:,:,:), &
-                     FieldFine_VI(iVar,:), Ghost_I, UseOrder4,&
+                     FieldFine_VI(iVar,:), Crit, Ghost_I, &
+                     UseOrder4, &
                      IsAccurateIn_II=IsAccurate_II, &
                      IsPositiveIn=IsPositive_V(iVar))
                 Field_VG(iVar,i2,nJp1_, k2) = Ghost_I(1)
@@ -1328,9 +1397,13 @@ contains
              FieldFine_VI(:,3) = Field1_VG(:,i2,j2,k3_)
 
              UseOrder4 = .not.DoOrder5Face_G(i2,j2,k0_)
+             ! Low order criterion of the first two fine cells
+             Crit = max(low_order_crit(i2,j2,1,iBlock), &
+                  low_order_crit(i2,j2,k2_,iBlock))
              do iVar = 1, nVar
                 call get_ghost_for_fine_blk(FieldCoarse_VIII(iVar,:,:,:), &
-                     FieldFine_VI(iVar,:), Ghost_I, UseOrder4,&
+                     FieldFine_VI(iVar,:), Crit, Ghost_I, &
+                     UseOrder4, &
                      IsAccurateIn_II=IsAccurate_II, &
                      IsPositiveIn=IsPositive_V(iVar))
                 Field_VG(iVar,i2,j2,k0_ ) = Ghost_I(1)
@@ -1446,9 +1519,13 @@ contains
              FieldFine_VI(:,3) = Field1_VG(:,i2,j2,nKm2_)
 
              UseOrder4 = .not.DoOrder5Face_G(i2,j2,nKp1_)
+             ! Low order criterion of the first two fine cells
+             Crit = max(low_order_crit(i2,j2,nk,iBlock), &
+                  low_order_crit(i2,j2,nKm1_,iBlock))
              do iVar = 1, nVar
                 call get_ghost_for_fine_blk(FieldCoarse_VIII(iVar,:,:,:), &
-                     FieldFine_VI(iVar,:), Ghost_I, UseOrder4,&
+                     FieldFine_VI(iVar,:), Crit, Ghost_I, &
+                     UseOrder4, &
                      IsAccurateIn_II=IsAccurate_II, &
                      IsPositiveIn=IsPositive_V(iVar))
                 Field_VG(iVar,i2,j2,nKp1_) = Ghost_I(1)
@@ -1481,6 +1558,7 @@ contains
     integer:: Di1, Dj1, Dk1
     integer:: DiLevel, DiLevel1, iVar
     real:: Orig, CellValue_I(4)
+    real:: Crit
     integer:: iFineNei_II(3,3), iEdge, iEdge1, nEdge, iStage
     logical:: IsFineNei_I(3)
     integer, parameter:: Edge1_ = 1, Edge2_ = 2, Corner_ = 3
@@ -1546,6 +1624,11 @@ contains
                            CellValue_I, Distance_I,&
                            IsPositiveIn=IsPositive_V(iVar))
                    enddo ! iVar
+                   ! Use the uncorrected ghost cell value for low order
+                   Crit = low_order_crit(i,jBegin,k,iBlock)
+                   if(Crit > 0.0) Field_VG(:,i,jBegin,k) = &
+                        (1 - Crit)*Field_VG(:,i,jBegin,k) &
+                        + Crit*Field_VG(:,i,jBegin+Dj,k)
                 enddo ! i
 
              enddo ! jDir1
@@ -1581,6 +1664,11 @@ contains
                            IsPositiveIn=IsPositive_V(iVar))
 
                    enddo ! ivar
+                   ! Use the uncorrected ghost cell value for low order
+                   Crit = low_order_crit(iBegin,j,k,iBlock)
+                   if(Crit > 0.0) Field_VG(:,iBegin,j,k) = &
+                        (1 - Crit)*Field_VG(:,iBegin,j,k) &
+                        + Crit*Field_VG(:,iBegin+Di,j,k)
                 enddo ! j
              enddo ! idir1
           endif
@@ -1946,6 +2034,11 @@ contains
                               IsPositiveIn=IsPositive_V(iVar)))
                       endif
                    enddo
+                   ! Use the uncorrected ghost cell value for low order
+                   Crit = low_order_crit(i,j,k,iBlock)
+                   if(Crit > 0.0) Field_VG(:,i,j,k) = &
+                        (1 - Crit)*Field_VG(:,i,j,k) &
+                        + Crit*Field_VG(:,i+Di1,j+Dj1,k+Dk1)
 
                 enddo; enddo; enddo
 
