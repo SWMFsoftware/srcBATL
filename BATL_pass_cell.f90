@@ -321,16 +321,13 @@ contains
     nSendStage = nProlongOrder
 
     if(UseHighResChange) then
-       ! HighResChange has an issue with boundary conditions so far. One
-       ! boundary block's corner/edge neighbors may be not defined (like
-       ! reflect boundary) and the ghost cell values are not accurate (the
-       ! values may be 777 after AMR). This problem only occurs with
-       ! resolution change along the boundary with reflect/shear/float
-       ! (boundary conditions that ghost cells depending on physical
-       ! cells) boundary conditions.
-       ! To solve the problem, fill in these corner/edge ghost cells with
-       ! the nearby face ghost cell value (see ModCellBoundary::set_edge_
-       ! corner_ghost)
+       ! The high order resolution change uses the edge and corner ghost
+       ! cells outside the domain. For boundary conditions that depend on
+       ! the physical cells (reflect/shear/float) these are copied from
+       ! the ghost cells inside the domain, so all ghost cells have to be
+       ! set before the first high order message pass: after AMR (the
+       ! values are 777) and after restart the application has to do
+       ! a second order message pass first.
 
        ! stage 1: first order prolongation and do_equal.
        ! stage 2:
